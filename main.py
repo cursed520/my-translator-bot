@@ -3,6 +3,7 @@ import asyncio
 import time
 import logging
 import threading
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 
 from pathlib import Path
 from dotenv import load_dotenv
@@ -12,9 +13,9 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardRemove
 )
 import requests
 
@@ -29,14 +30,14 @@ log = logging.getLogger(__name__)
 ENV_PATH = Path(__file__).parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-DEEPL_API_KEY = os.getenv("DEEPL_API_KEY", "").strip()
+BOT_TOKEN = ("9225659328:AAEPlAJrWt6xanaW76rzKCYsqcD0j2Zi3BA")
+DEEPL_API_KEY = ("87d770ae-1734-4fb1-a9b9-fd20cb85faa2:fx")
 
 if not BOT_TOKEN:
-    raise ValueError("Не найден BOT_TOKEN в .env или переменных окружения")
+    raise ValueError("Не найден BOT_TOKEN в .env")
 
 if not DEEPL_API_KEY:
-    raise ValueError("Не найден DEEPL_API_KEY в .env или переменных окружения")
+    raise ValueError("Не найден DEEPL_API_KEY в .env")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -75,19 +76,27 @@ MIN_INTERVAL = 1.0
 user_language = {}
 _last_request = {}
 
-
-def _build_language_keyboard() -> InlineKeyboardMarkup:
-    buttons = [
-        [InlineKeyboardButton(text=name, callback_data=f"lang:{code}")]
-        for code, (name, _) in LANGUAGES.items()
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+# Сопоставление текста кнопки -> код языка
+BUTTON_TO_LANG = {name: code for code, (name, _) in LANGUAGES.items()}
 
 
-LANGUAGE_KEYBOARD = _build_language_keyboard()
+def language_keyboard() -> ReplyKeyboardMarkup:
+    buttons = []
+    items = list(LANGUAGES.items())
+    for i in range(0, len(items), 2):
+        row = []
+        for code, (name, _) in items[i:i+2]:
+            row.append(KeyboardButton(text=name))
+        buttons.append(row)
+    return ReplyKeyboardMarkup(
+        keyboard=buttons,
+        resize_keyboard=True,
+        one_time_keyboard=False,
+        input_field_placeholder="Выбери язык или отправь текст"
+    )
 
 
-# ---------- Перевод через DeepL API ----------
+# ---------- DeepL ----------
 def _translate_sync(text: str, target_language: str) -> str:
     _, deepl_code = LANGUAGES[target_language]
     url = "https://api-free.deepl.com/v2/translate"
@@ -106,46 +115,43 @@ async def start(message: Message):
 
     await message.answer(
         "👋 Привет! Я бот-переводчик.\n\n"
-        "🌍 Перевожу текст через DeepL.\n\n"
-        "По умолчанию перевожу на русский.\n\n"
-        "Отправь мне текст, и я его переведу!\n\n"
-        "⚙️ Команда /lang — выбрать язык перевода."
+        "🌍 Выбери язык кнопкой ниже или отправь текст — переведу на русский.\n\n"
+        "⚙️ Язык можно сменить в любой момент, нажав на кнопку.",
+        reply_markup=language_keyboard()   # <-- вот эта строка обязательна
     )
-
 
 @dp.message(Command("lang"))
 async def choose_language(message: Message):
     await message.answer(
-        "🌍 Выбери язык, на который переводить:",
-        reply_markup=LANGUAGE_KEYBOARD
+        "🌍 Выбери язык перевода кнопкой ниже:",
+        reply_markup=language_keyboard()
     )
 
 
-@dp.callback_query(F.data.startswith("lang:"))
-async def set_language(callback: CallbackQuery):
-    language = callback.data.split(":", 1)[1]
+@dp.message(Command("hide"))
+async def hide_keyboard(message: Message):
+    await message.answer(
+        "Клавиатура скрыта. Чтобы вернуть — отправь /lang.",
+        reply_markup=ReplyKeyboardRemove()
+    )
 
-    if language not in LANGUAGES:
-        await callback.answer("Неизвестный язык", show_alert=True)
-        return
 
-    user_language[callback.from_user.id] = language
+@dp.message(F.text.in_(BUTTON_TO_LANG.keys()))
+async def set_language_by_button(message: Message):
+    language = BUTTON_TO_LANG[message.text]
+    user_language[message.from_user.id] = language
 
-    try:
-        await callback.message.edit_text(
-            f"✅ Язык перевода установлен: {LANGUAGES[language][0]}"
-        )
-    except Exception:
-        pass
-
-    await callback.answer("Язык изменён!")
+    await message.answer(
+        f"✅ Язык перевода установлен: {LANGUAGES[language][0]}",
+        reply_markup=language_keyboard()
+    )
 
 
 @dp.message(F.text.startswith("/"))
 async def unknown_command(message: Message):
     await message.answer(
         "❓ Неизвестная команда.\n"
-        "Используй /start или /lang."
+        "Используй /start, /lang или /hide."
     )
 
 
@@ -194,20 +200,11 @@ async def translate_message(message: Message):
 
         low = error_text.lower()
         if "quota" in low or "limit" in low:
-            msg = (
-                "📊 Закончилась квота DeepL.\n"
-                "Проверь расход в личном кабинете DeepL."
-            )
+            msg = "📊 Закончилась квота DeepL."
         elif "authorization" in low or "403" in low or "401" in low:
-            msg = (
-                "🔑 Ошибка авторизации DeepL.\n"
-                "Проверь DEEPL_API_KEY."
-            )
+            msg = "🔑 Ошибка авторизации DeepL. Проверь DEEPL_API_KEY."
         else:
-            msg = (
-                "❌ Не удалось перевести текст.\n"
-                "Попробуй ещё раз немного позже."
-            )
+            msg = "❌ Не удалось перевести текст. Попробуй позже."
 
         try:
             await status.edit_text(msg)
@@ -220,11 +217,9 @@ async def non_text_message(message: Message):
     await message.answer("Пока я умею переводить только текст 🙂")
 
 
-# ---------- Запуск ----------
 async def main():
     log.info("Бот запущен! Движок: DeepL")
 
-    # Flask в отдельном потоке, чтобы Render видел открытый порт
     threading.Thread(target=run_web, daemon=True).start()
 
     await dp.start_polling(bot)
@@ -232,13 +227,6 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-
-
-
-
-
 
 
 
